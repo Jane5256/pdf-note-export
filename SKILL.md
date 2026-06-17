@@ -58,7 +58,13 @@ For richer chapter grouping, install `pypdf` if needed:
 python3 -m pip install --user pypdf
 ```
 
-The helper script works without `pypdf`, but will only use the section names exposed by `pdfannots`.
+For PDFs whose highlight objects exist but `pdfannots` cannot map them back to text, install `pdfplumber` for coordinate-based fallback extraction:
+
+```bash
+python3 -m pip install --user pdfplumber
+```
+
+The helper script works without `pypdf` and `pdfplumber`, but will lose richer chapter grouping or fallback extraction when those packages are unavailable.
 
 ## Workflow
 
@@ -115,6 +121,7 @@ Rules:
 - If no annotations are found, say so and do not create an empty final note unless the user asks.
 - If the PDF is from Apple Books, remind the user that only annotations embedded in the PDF file can be extracted. Books/EPUB app-only highlights may not be present in the PDF.
 - If `pdfannots` emits font warnings but the Markdown output is valid, treat them as non-blocking.
+- If `pdfannots` reports no notes but the PDF has embedded annotation objects, the helper script automatically tries the `pdfplumber` fallback.
 - If chapter headings are too coarse, explain that the PDF outline does not contain finer sections.
 - If the target path is outside the current sandbox, request permission before writing there.
 

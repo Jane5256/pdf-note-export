@@ -55,19 +55,19 @@ def parse_items(raw: str) -> list[dict[str, str]]:
     return items
 
 
-def outline_hierarchy(pdf: Path) -> dict[str, list[str]]:
+def outline_entries(pdf: Path) -> list[dict[str, object]]:
     try:
         from pypdf import PdfReader  # type: ignore
     except Exception:
-        return {}
+        return []
 
     try:
         reader = PdfReader(str(pdf))
         outline = getattr(reader, "outline", [])
     except Exception:
-        return {}
+        return []
 
-    hierarchy: dict[str, list[str]] = {}
+    entries: list[dict[str, object]] = []
 
     def walk(items: list[object], parents: list[str]) -> None:
         last_title: str | None = None
@@ -78,20 +78,113 @@ def outline_hierarchy(pdf: Path) -> dict[str, list[str]]:
                 else:
                     walk(item, parents)
                 continue
-            title = ""
             try:
                 title = str(item.get("/Title", "")).strip()  # type: ignore[attr-defined]
+                page_number = reader.get_destination_page_number(item) + 1  # type: ignore[arg-type]
             except Exception:
                 title = str(item).strip()
+                page_number = 1
             if title:
-                hierarchy.setdefault(title, parents.copy())
+                entries.append({"title": title, "page": page_number, "parents": parents.copy()})
                 last_title = title
 
     try:
         walk(outline, [])
     except Exception:
-        return {}
+        return []
+    return entries
+
+
+def outline_hierarchy(pdf: Path) -> dict[str, list[str]]:
+    hierarchy: dict[str, list[str]] = {}
+    for entry in outline_entries(pdf):
+        title = str(entry["title"])
+        parents = list(entry["parents"])  # type: ignore[arg-type]
+        hierarchy.setdefault(title, parents)
     return hierarchy
+
+
+def section_for_page(entries: list[dict[str, object]], page_number: int) -> str:
+    candidates = [entry for entry in entries if int(entry["page"]) <= page_number]
+    if not candidates:
+        return "未分章节"
+    return str(max(candidates, key=lambda entry: int(entry["page"]))["title"])
+
+
+def extract_text_from_bbox(page: object, bbox: tuple[float, float, float, float]) -> str:
+    try:
+        cropped = page.crop(bbox)  # type: ignore[attr-defined]
+        return (cropped.extract_text(x_tolerance=1, y_tolerance=3) or "").strip()
+    except Exception:
+        return ""
+
+
+def fallback_items_from_pdf_annots(pdf: Path) -> list[dict[str, str]]:
+    try:
+        import pdfplumber  # type: ignore
+        from pypdf import PdfReader  # type: ignore
+    except Exception:
+        return []
+
+    try:
+        reader = PdfReader(str(pdf))
+        entries = outline_entries(pdf)
+        items: list[dict[str, str]] = []
+        with pdfplumber.open(str(pdf)) as plumber_pdf:
+            for page_index, pdf_page in enumerate(reader.pages):
+                annots = pdf_page.get("/Annots")
+                if not annots:
+                    continue
+                try:
+                    annotations = annots.get_object()
+                except Exception:
+                    annotations = annots
+                plumber_page = plumber_pdf.pages[page_index]
+                page_height = float(plumber_page.height)
+                for annot_ref in annotations:
+                    try:
+                        annot = annot_ref.get_object()
+                    except Exception:
+                        continue
+                    subtype = str(annot.get("/Subtype", ""))
+                    if subtype not in {"/Highlight", "/Underline", "/Squiggly", "/StrikeOut", "/Square"}:
+                        continue
+                    boxes: list[tuple[float, float, float, float]] = []
+                    quad_points = annot.get("/QuadPoints")
+                    if quad_points:
+                        points = [float(value) for value in quad_points]
+                        for start in range(0, len(points), 8):
+                            quad = points[start : start + 8]
+                            if len(quad) < 8:
+                                continue
+                            xs = quad[0::2]
+                            ys = quad[1::2]
+                            boxes.append((min(xs), min(ys), max(xs), max(ys)))
+                    else:
+                        rect = annot.get("/Rect")
+                        if rect and len(rect) == 4:
+                            x0, y0, x1, y1 = [float(value) for value in rect]
+                            boxes.append((min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)))
+
+                    fragments: list[str] = []
+                    for x0, y0, x1, y1 in boxes:
+                        margin = 2.0
+                        bbox = (
+                            max(0.0, x0 - margin),
+                            max(0.0, page_height - y1 - margin),
+                            min(float(plumber_page.width), x1 + margin),
+                            min(page_height, page_height - y0 + margin),
+                        )
+                        fragment = extract_text_from_bbox(plumber_page, bbox)
+                        if fragment and fragment not in fragments:
+                            fragments.append(fragment)
+                    text = " ".join(fragments).strip()
+                    if text:
+                        page_number = page_index + 1
+                        items.append({"section": section_for_page(entries, page_number), "text": text})
+        return items
+    except Exception:
+        return []
 
 
 def clean_text(text: str) -> str:
@@ -170,6 +263,10 @@ def main() -> int:
     pdfannots = find_pdfannots(args.pdfannots)
     raw = raw_annotations(pdfannots, pdf)
     items = parse_items(raw)
+    extraction_method = "pdfannots"
+    if not items:
+        items = fallback_items_from_pdf_annots(pdf)
+        extraction_method = "pdfplumber-fallback"
     if not items and not args.allow_empty:
         print("No PDF annotations were found; no output file was written.", file=sys.stderr)
         return 2
@@ -178,6 +275,7 @@ def main() -> int:
     final.write_text(markdown, encoding="utf-8")
     print(f"output={final}")
     print(f"notes={len(items)}")
+    print(f"method={extraction_method}")
     return 0
 
 
